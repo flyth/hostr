@@ -33,6 +33,7 @@ type Config struct {
 	// record and a wildcard certificate that only the operator can arrange.
 	AliasDomain   string
 	MaxUpload     int64
+	MaxStorage    int64
 	SecureCookies bool
 	TrustProxy    bool
 }
@@ -62,6 +63,7 @@ func main() {
 		AdminDomain:   normDomain(env("HOSTR_ADMIN_DOMAIN", "")),
 		AliasDomain:   normDomain(env("HOSTR_ALIAS_DOMAIN", "")),
 		MaxUpload:     envInt("HOSTR_MAX_UPLOAD", 100<<20),
+		MaxStorage:    envInt("HOSTR_MAX_STORAGE", 10<<30),
 		SecureCookies: env("HOSTR_SECURE_COOKIES", "true") != "false",
 		TrustProxy:    env("HOSTR_TRUST_PROXY", "") == "true",
 	}
@@ -94,6 +96,7 @@ func main() {
 		log:          logger,
 		spa:          spa,
 	}
+	s.storage.limit, s.storage.siblings = cfg.MaxStorage, db.siblings
 	s.api = s.routes()
 
 	if err := s.bootstrap(); err != nil {
@@ -115,7 +118,8 @@ func main() {
 		Addr:    cfg.Addr,
 		Handler: s,
 		// No Read/WriteTimeout: a 100 MB upload or download on a slow link is
-		// legitimate. The header timeout plus MaxBytesReader bound the abuse.
+		// legitimate. The header timeout, MaxBytesReader and the deadlines the
+		// upload handlers set for themselves bound the abuse.
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -127,6 +131,16 @@ func main() {
 		for range time.Tick(statsFlush) {
 			if err := db.Flush(); err != nil {
 				logger.Printf("writing traffic counters: %v", err)
+			}
+		}
+	}()
+
+	// Abandoned uploads expire on a clock rather than on the next deploy: the
+	// site they were abandoned on may never see another one.
+	go func() {
+		for ; ; time.Sleep(time.Hour) {
+			if n := s.storage.SweepUploads(time.Now()); n > 0 {
+				logger.Printf("removed %d abandoned uploads", n)
 			}
 		}
 	}()
@@ -270,9 +284,12 @@ func env(key, def string) string {
 
 func envInt(key string, def int64) int64 {
 	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			// Falling back to the default would hide a limit set wrong.
+			log.Fatalf("%s must be a positive number of bytes: %q", key, v)
 		}
+		return n
 	}
 	return def
 }

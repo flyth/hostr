@@ -618,6 +618,23 @@ func (db *DB) Resolve(domain string) (*Site, *Alias) {
 	return nil, nil
 }
 
+// siblings names a site's owner and every site that account owns, this one
+// included.
+func (db *DB) siblings(siteID string) (owner string, sites []string) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	s, ok := db.d.Sites[siteID]
+	if !ok {
+		return "", []string{siteID}
+	}
+	for id, x := range db.d.Sites {
+		if x.Owner == s.Owner {
+			sites = append(sites, id)
+		}
+	}
+	return s.Owner, sites
+}
+
 // SitesFor returns the sites a user may deploy to and read.
 func (db *DB) SitesFor(u *User) []*Site {
 	db.mu.RLock()

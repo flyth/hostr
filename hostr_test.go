@@ -39,6 +39,7 @@ func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 		log:          log.New(io.Discard, "", 0),
 		spa:          os.DirFS(dir), // no SPA in tests
 	}
+	s.storage.siblings = db.siblings
 	s.api = s.routes()
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
@@ -275,14 +276,14 @@ func TestConcurrentDeploysKeepManifestConsistent(t *testing.T) {
 	const site = "site1"
 
 	shared := []byte("shared")
-	if _, err := st.PutBlob(site, sum(shared), bytes.NewReader(shared)); err != nil {
+	if _, err := st.PutBlob(site, "", sum(shared), bytes.NewReader(shared)); err != nil {
 		t.Fatal(err)
 	}
 	small := FileEntry{Hash: sum(shared), Size: int64(len(shared))}
 
 	for i := range 60 {
 		extra := fmt.Appendf(nil, "extra-%d", i)
-		if _, err := st.PutBlob(site, sum(extra), bytes.NewReader(extra)); err != nil {
+		if _, err := st.PutBlob(site, "", sum(extra), bytes.NewReader(extra)); err != nil {
 			t.Fatal(err)
 		}
 		big := map[string]FileEntry{
@@ -294,11 +295,11 @@ func TestConcurrentDeploysKeepManifestConsistent(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			st.Deploy(site, "", map[string]FileEntry{"a.html": small}) //nolint:errcheck // losing the race is a valid outcome
+			st.Deploy(site, nil, "", map[string]FileEntry{"a.html": small}) //nolint:errcheck // losing the race is a valid outcome
 		}()
 		go func() {
 			defer wg.Done()
-			st.Deploy(site, "", big) //nolint:errcheck // as above
+			st.Deploy(site, nil, "", big) //nolint:errcheck // as above
 		}()
 		wg.Wait()
 

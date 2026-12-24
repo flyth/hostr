@@ -82,7 +82,9 @@ The command prints one URL per file. **Report those URLs back verbatim** — the
 are the deliverable.
 
 Only content that actually changed is uploaded, so re-pushing an identical file
-costs one request and no bytes.
+costs one request and no bytes. Files over 8 MiB go up in parts; if a push is
+interrupted, run the same command again and a half-sent file continues from the
+parts that arrived.
 
 ## 4. Push a whole directory
 
@@ -180,4 +182,6 @@ one of these over sharing an unrestricted token.
 | `this token is limited to file access within its scopes` | the operation needs a wider token; ask the site owner |
 | `this token is limited to one site's files` | the token is bound to one site and cannot act on the account |
 | `file exceeds the upload limit` | over the server's per-file ceiling, 100 MB by default |
-| `413` from a proxy | the reverse proxy's body limit is below the server's |
+| `too many unfinished uploads` | 100 interrupted large uploads on this token; they expire after 24 hours |
+| `storage limit reached` | the site owner's account is full; delete something or ask them. Retrying does not help |
+| `413` from a proxy | the reverse proxy's body limit is too low; it should allow 16 MiB |
