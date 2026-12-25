@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { get, post, humanBytes, ago, type Site } from '$lib/api';
+  import { get, post, humanBytes, ago, type Site } from '#lib/api.ts';
 
   let sites = $state<Site[]>([]);
   let loading = $state(true);

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { get, post, del, ago, type Token } from '$lib/api';
-  import TokenLimits from '$lib/TokenLimits.svelte';
-  import { session } from '$lib/session.svelte';
+  import { get, post, del, ago, type Token } from '#lib/api.ts';
+  import TokenLimits from '#lib/TokenLimits.svelte';
+  import { session } from '#lib/session.svelte.ts';
 
   let tokens = $state<Token[]>([]);
   let label = $state('');

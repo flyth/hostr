@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { get, post, del, ago, type Invite } from '$lib/api';
+  import { get, post, del, ago, type Invite } from '#lib/api.ts';
 
   let invites = $state<Invite[]>([]);
   let error = $state('');
