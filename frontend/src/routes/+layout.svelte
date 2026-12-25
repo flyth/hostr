@@ -2,8 +2,8 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { session } from '$lib/session.svelte';
-  import Login from '$lib/Login.svelte';
+  import { session } from '#lib/session.svelte.ts';
+  import Login from '#lib/Login.svelte';
 
   let { children } = $props();
 

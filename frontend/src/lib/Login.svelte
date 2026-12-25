@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { session } from '$lib/session.svelte';
+  import { session } from '#lib/session.svelte.ts';
 
   let mode = $state<'login' | 'invite'>('login');
   let name = $state('');

@@ -13,11 +13,11 @@
     type Site,
     type Stats,
     type Token,
-  } from '$lib/api';
-  import TokenLimits from '$lib/TokenLimits.svelte';
-  import { session } from '$lib/session.svelte';
-  import { mount as mountBrowser } from '$lib/browser.js';
-  import '$lib/browser.css';
+  } from '#lib/api.ts';
+  import TokenLimits from '#lib/TokenLimits.svelte';
+  import { session } from '#lib/session.svelte.ts';
+  import { mount as mountBrowser } from '#lib/browser.js';
+  import '#lib/browser.css';
 
   const id = $derived(page.params.id!);
 

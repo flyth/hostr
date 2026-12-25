@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Token } from '$lib/api';
+  import type { Token } from '#lib/api.ts';
 
   // What a token cannot do is the only interesting thing about it once it has
   // been minted, and it is the one thing the list used to leave out. Rendered
