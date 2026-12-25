@@ -115,6 +115,10 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/sites/{id}/raw", s.siteFiles(s.handleRawBlob))
 	mux.HandleFunc("POST /api/sites/{id}/check", s.siteFiles(s.handleCheck))
 	mux.HandleFunc("PUT /api/sites/{id}/blobs/{hash}", s.siteFiles(s.handlePutBlob))
+	mux.HandleFunc("GET /api/sites/{id}/blobs/{hash}/parts", s.siteFiles(s.handleListParts))
+	mux.HandleFunc("PUT /api/sites/{id}/blobs/{hash}/parts/{part}", s.siteFiles(s.handlePutPart))
+	mux.HandleFunc("POST /api/sites/{id}/blobs/{hash}/parts", s.siteFiles(s.handleFinishUpload))
+	mux.HandleFunc("DELETE /api/sites/{id}/blobs/{hash}/parts", s.siteFiles(s.handleDropUpload))
 	mux.HandleFunc("POST /api/sites/{id}/deploy", s.siteFiles(s.handleDeploy))
 	mux.HandleFunc("POST /api/sites/{id}/members", s.site(s.handleAddMember))
 	mux.HandleFunc("DELETE /api/sites/{id}/members/{user}", s.site(s.handleRemoveMember))
@@ -561,12 +565,16 @@ func (s *Server) handleDeleteSite(w http.ResponseWriter, r *http.Request, c call
 	if !requireOwner(w, c, site, "delete a site") {
 		return
 	}
+	// Files first: once the record is gone nothing counts them any more, and
+	// nobody can ask for them to be deleted again.
+	if err := s.storage.DeleteSite(site.ID); err != nil {
+		s.log.Printf("deleting files of site %s: %v", site.ID, err)
+		writeErr(w, http.StatusInternalServerError, "could not delete all files; try again")
+		return
+	}
 	if err := s.db.DeleteSite(site.ID); err != nil {
 		writeStoreErr(w, err)
 		return
-	}
-	if err := s.storage.DeleteSite(site.ID); err != nil {
-		s.log.Printf("site %s deleted from index but files remain: %v", site.ID, err)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -653,6 +661,28 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request, c calle
 	writeJSON(w, http.StatusOK, map[string]any{"path": dir, "entries": entries})
 }
 
+// writePublished reports what a write left behind. A scoped token hears about
+// its own scopes only, and not whether anything was collected: that depends on
+// whether the rest of the site still uses the same content.
+func writePublished(w http.ResponseWriter, c caller, m *Manifest, removed int) {
+	mine := visible(c, m)
+	out := map[string]any{"version": m.Version, "files": len(mine.Files), "bytes": mine.Usage()}
+	if !c.scoped() {
+		out["removed"] = removed
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) writePublishErr(w http.ResponseWriter, site *Site, err error) {
+	for _, ours := range []error{errNoRoom, errNotFound, errManifest} {
+		if errors.Is(err, ours) {
+			s.writeStorageErr(w, site, err)
+			return
+		}
+	}
+	writeErr(w, http.StatusBadRequest, err.Error())
+}
+
 // handlePatchFiles adds or replaces the named files and deletes the named
 // paths, touching nothing else. This is what a single-file upload uses, and
 // what the browser's delete controls call; a delete ending in "/" takes the
@@ -695,16 +725,14 @@ func (s *Server) handlePatchFiles(w http.ResponseWriter, r *http.Request, c call
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	m, removed, err := s.storage.Patch(site.ID, req.Set, req.Delete)
+	m, removed, err := s.storage.Patch(site.ID, c.token, req.Set, req.Delete)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		s.writePublishErr(w, site, err)
 		return
 	}
 	s.log.Printf("patch site=%s domain=%s by=%s set=%d delete=%d version=%d gc=%d",
 		site.Slug, site.Domain, c.user.Name, len(req.Set), len(req.Delete), m.Version, removed)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version": m.Version, "files": len(m.Files), "bytes": m.Usage(), "removed": removed,
-	})
+	writePublished(w, c, m, removed)
 }
 
 // inlineType lists what may be rendered in place on the *control panel's*
@@ -771,16 +799,11 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request, c caller, s
 	// a scoped token would turn it into an oracle: upload nothing, submit the
 	// hash of a guessed document, and learn whether that exact content exists
 	// somewhere the token cannot read. A scoped caller is told about content
-	// its own scopes already reference and nothing else, so at worst it
-	// re-uploads bytes the server happens to have.
+	// its own scopes already reference or it uploaded itself and nothing else,
+	// so at worst it re-uploads bytes the server happens to have.
 	var mine map[string]bool
 	if c.scoped() {
-		mine = map[string]bool{}
-		for p, e := range s.storage.Manifest(site.ID).Files {
-			if c.token.allowsFile(p) {
-				mine[e.Hash] = true
-			}
-		}
+		mine = s.storage.known(site.ID, c.token, s.storage.Manifest(site.ID))
 	}
 
 	missing := []string{}
@@ -811,8 +834,21 @@ func (s *Server) handlePutBlob(w http.ResponseWriter, r *http.Request, c caller,
 		writeErr(w, http.StatusBadRequest, errBadHash.Error())
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload)
-	n, err := s.storage.PutBlob(site.ID, hash, body)
+	// A declared length only serves to say no early; what counts is what comes.
+	if err := s.storage.fits(site.ID, min(r.ContentLength, s.cfg.MaxUpload)); err != nil {
+		s.writeStorageErr(w, site, err)
+		return
+	}
+	body := s.storage.meter(site.ID, http.MaxBytesReader(w, r.Body, s.cfg.MaxUpload))
+	defer body.Close()
+	// Slow is fine, silent is not: each step it reserves has its own deadline,
+	// or idle connections could sit on an account's allowance for good.
+	reserve, conn := body.reserve, http.NewResponseController(w)
+	body.reserve = func() (func(), error) {
+		_ = conn.SetReadDeadline(time.Now().Add(partTimeout))
+		return reserve()
+	}
+	n, err := s.storage.PutBlob(site.ID, c.token.uploader(), hash, body)
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
@@ -823,8 +859,7 @@ func (s *Server) handlePutBlob(w http.ResponseWriter, r *http.Request, c caller,
 			writeErr(w, http.StatusBadRequest, "content does not match the declared hash")
 			return
 		}
-		s.log.Printf("blob write for site %s: %v", site.ID, err)
-		writeErr(w, http.StatusInternalServerError, "could not store file")
+		s.writeStorageErr(w, site, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"hash": hash, "size": n})
@@ -852,16 +887,14 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request, c caller, 
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	m, removed, err := s.storage.Deploy(site.ID, scope, req.Files)
+	m, removed, err := s.storage.Deploy(site.ID, c.token, scope, req.Files)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		s.writePublishErr(w, site, err)
 		return
 	}
 	s.log.Printf("deploy site=%s domain=%s scope=%q by=%s files=%d version=%d gc=%d",
 		site.Slug, site.Domain, scope, c.user.Name, len(m.Files), m.Version, removed)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version": m.Version, "files": len(m.Files), "bytes": m.Usage(), "removed": removed,
-	})
+	writePublished(w, c, m, removed)
 }
 
 func (s *Server) handleAddMember(w http.ResponseWriter, r *http.Request, c caller, site *Site) {

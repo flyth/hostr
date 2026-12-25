@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -33,18 +34,34 @@ type Manifest struct {
 	Version int                  `json:"version"`
 	Updated time.Time            `json:"updated"`
 	Files   map[string]FileEntry `json:"files"`
+
+	held int64 // footprint, worked out once when the manifest is loaded or published
 }
 
 type Storage struct {
 	root string
 
+	// limit is how many bytes the sites of one account may hold together, zero
+	// for no limit. siblings names a site's owner and every site they own.
+	limit    int64
+	siblings func(siteID string) (owner string, sites []string)
+	reserved map[string]int64 // owner -> bytes arriving right now, guarded by mu
+
 	mu    sync.RWMutex
 	cache map[string]*Manifest   // siteID -> manifest, populated on read
 	locks map[string]*sync.Mutex // siteID -> deploy lock, see siteLock
+	// staged is what has been uploaded and not published, see staged.go. gone
+	// marks deleted sites, so a write still in flight does not bring one back.
+	staged map[string]*staging
+	gone   map[string]bool
 }
 
 func newStorage(root string) *Storage {
-	return &Storage{root: root, cache: map[string]*Manifest{}, locks: map[string]*sync.Mutex{}}
+	return &Storage{
+		root: root, reserved: map[string]int64{},
+		cache: map[string]*Manifest{}, locks: map[string]*sync.Mutex{},
+		staged: map[string]*staging{}, gone: map[string]bool{},
+	}
 }
 
 // siteLock serialises everything that mutates one site's files. Deploy has to
@@ -61,6 +78,12 @@ func (st *Storage) siteLock(siteID string) *sync.Mutex {
 		st.locks[siteID] = lk
 	}
 	return lk
+}
+
+func (st *Storage) isGone(siteID string) bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.gone[siteID]
 }
 
 var errBadHash = errors.New("hash must be 64 lowercase hex characters")
@@ -125,8 +148,8 @@ func (st *Storage) HasBlob(siteID, hash string) bool {
 // PutBlob streams r to disk, verifying that its content really hashes to
 // `hash`. A mismatch is discarded — the server never takes the client's word
 // for what it uploaded, which is what makes the "skip what's already there"
-// protocol safe.
-func (st *Storage) PutBlob(siteID, hash string, r io.Reader) (int64, error) {
+// protocol safe. who is the uploader the content is staged for.
+func (st *Storage) PutBlob(siteID, who, hash string, r io.Reader) (int64, error) {
 	if !validHash(hash) {
 		return 0, errBadHash
 	}
@@ -155,7 +178,18 @@ func (st *Storage) PutBlob(siteID, hash string, r io.Reader) (int64, error) {
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		return 0, err
 	}
-	return n, os.Rename(tmp.Name(), dst)
+
+	lk := st.siteLock(siteID)
+	lk.Lock()
+	defer lk.Unlock()
+	if st.isGone(siteID) {
+		return 0, errNotFound
+	}
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		return 0, err
+	}
+	st.stage(siteID, who, hash, n)
+	return n, nil
 }
 
 func (st *Storage) OpenBlob(siteID, hash string) (*os.File, error) {
@@ -172,27 +206,41 @@ func (st *Storage) Manifest(siteID string) *Manifest {
 	if ok {
 		return m
 	}
-	m = st.readManifest(siteID)
+	m, err := st.loadManifest(siteID)
 	st.mu.Lock()
-	st.cache[siteID] = m
-	st.mu.Unlock()
+	defer st.mu.Unlock()
+	// A deploy may have published while this was reading. Its manifest is the
+	// newer one, and caching ours over it would undo that deploy.
+	if cur, ok := st.cache[siteID]; ok {
+		return cur
+	}
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		st.cache[siteID] = m
+	}
 	return m
 }
 
-func (st *Storage) readManifest(siteID string) *Manifest {
+// errManifest keeps a site that cannot be read from being mistaken for an empty
+// one, which the next publish would then make true.
+var errManifest = errors.New("this site's manifest cannot be read; the operator has to restore or remove its manifest.json")
+
+// loadManifest reads a manifest from disk. It is never nil: a site that has
+// published nothing has an empty one, and the error is os.ErrNotExist.
+func (st *Storage) loadManifest(siteID string) (*Manifest, error) {
 	empty := &Manifest{Files: map[string]FileEntry{}}
 	b, err := os.ReadFile(st.manifestPath(siteID))
 	if err != nil {
-		return empty
+		return empty, err
 	}
 	var m Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return empty
+		return empty, err
 	}
 	if m.Files == nil {
 		m.Files = map[string]FileEntry{}
 	}
-	return &m
+	m.held = m.footprint()
+	return &m, nil
 }
 
 // scopePrefix turns a scope into the path prefix its files live under. The
@@ -214,7 +262,7 @@ func scopePrefix(scope string) (string, bool) {
 // it, leaving everything else untouched. Every referenced blob must already be
 // uploaded; anything the new manifest drops is garbage collected, which is how
 // deletions propagate. Paths in `files` are relative to the scope.
-func (st *Storage) Deploy(siteID, scope string, files map[string]FileEntry) (*Manifest, int, error) {
+func (st *Storage) Deploy(siteID string, by *Token, scope string, files map[string]FileEntry) (*Manifest, int, error) {
 	prefix, ok := scopePrefix(scope)
 	if !ok {
 		return nil, 0, errors.New("illegal scope: " + scope)
@@ -234,7 +282,7 @@ func (st *Storage) Deploy(siteID, scope string, files map[string]FileEntry) (*Ma
 		}
 		clean[cp] = e
 	}
-	return st.commit(siteID, func(cur map[string]FileEntry) error {
+	return st.commit(siteID, by, clean, func(cur map[string]FileEntry) error {
 		for p := range cur {
 			if strings.HasPrefix(p, prefix) {
 				delete(cur, p)
@@ -255,7 +303,7 @@ func (st *Storage) Deploy(siteID, scope string, files map[string]FileEntry) (*Ma
 // Patch adds or replaces the listed files and deletes the listed paths, and
 // touches nothing else. A delete entry ending in "/" removes that whole
 // subtree; "/" on its own is every file in the site.
-func (st *Storage) Patch(siteID string, set map[string]FileEntry, del []string) (*Manifest, int, error) {
+func (st *Storage) Patch(siteID string, by *Token, set map[string]FileEntry, del []string) (*Manifest, int, error) {
 	clean := make(map[string]FileEntry, len(set))
 	for p, e := range set {
 		cp, ok := cleanPath(p)
@@ -288,7 +336,7 @@ func (st *Storage) Patch(siteID string, set map[string]FileEntry, del []string) 
 		}
 		exact = append(exact, cp)
 	}
-	return st.commit(siteID, func(cur map[string]FileEntry) error {
+	return st.commit(siteID, by, clean, func(cur map[string]FileEntry) error {
 		for _, p := range exact {
 			delete(cur, p)
 		}
@@ -310,16 +358,34 @@ func (st *Storage) Patch(siteID string, set map[string]FileEntry, del []string) 
 // result as the next version. Read-modify-write has to happen inside the site
 // lock or two concurrent scoped deploys would each merge onto a stale base and
 // the later one would silently drop the earlier one's files.
-func (st *Storage) commit(siteID string, mutate func(map[string]FileEntry) error) (*Manifest, int, error) {
+//
+// set is the content mutate introduces, and by the token introducing it.
+func (st *Storage) commit(siteID string, by *Token, set map[string]FileEntry, mutate func(map[string]FileEntry) error) (*Manifest, int, error) {
 	lk := st.siteLock(siteID)
 	lk.Lock()
 	defer lk.Unlock()
+	if st.isGone(siteID) {
+		return nil, 0, errNotFound
+	}
 
 	st.mu.RLock()
 	prev := st.cache[siteID]
 	st.mu.RUnlock()
 	if prev == nil {
-		prev = st.readManifest(siteID)
+		var err error
+		if prev, err = st.loadManifest(siteID); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, 0, fmt.Errorf("%w (%v)", errManifest, err)
+		}
+	}
+
+	who := by.uploader()
+	if who != "" {
+		known := st.known(siteID, by, prev)
+		for p, e := range set {
+			if !known[e.Hash] {
+				return nil, 0, errMissingContent(p)
+			}
+		}
 	}
 
 	next := make(map[string]FileEntry, len(prev.Files))
@@ -338,17 +404,18 @@ func (st *Storage) commit(siteID string, mutate func(map[string]FileEntry) error
 	changed := false
 	for p, e := range next {
 		if pe, ok := prev.Files[p]; ok && pe.Hash == e.Hash {
+			next[p] = pe // not e: its size is whatever the client says
 			continue
 		}
 		changed = true
 		info, err := os.Stat(st.blobPath(siteID, e.Hash))
 		if err != nil || !validHash(e.Hash) {
-			return nil, 0, errors.New("missing uploaded content for " + p + "; re-run the deploy")
+			return nil, 0, errMissingContent(p)
 		}
-		// The size comes from disk, never from the client. A declared size is
-		// only ever used for display and quota arithmetic, and taking it on
-		// trust let a caller report a negative total or a one-byte file that
-		// is really two hundred megabytes.
+		// The size comes from disk, never from the client. The storage limit
+		// adds these up, and taking them on trust would let a caller report a
+		// negative total or a one-byte file that is really two hundred
+		// megabytes.
 		e.Size = info.Size()
 		next[p] = e
 	}
@@ -356,10 +423,19 @@ func (st *Storage) commit(siteID string, mutate func(map[string]FileEntry) error
 		// Nothing actually moved: no new version, no rewrite, no sweep. A
 		// no-op push or a delete that matched nothing should not churn the
 		// manifest or make the site look freshly deployed.
+		st.unstage(siteID, who, set)
 		return prev, 0, nil
 	}
 
 	m := &Manifest{Version: prev.Version + 1, Updated: time.Now().UTC(), Files: next}
+	m.held = m.footprint()
+	// Publishing a staged upload moves it from one column to the other. Only
+	// what is left over — the same content under more names — is growth.
+	release, err := st.reserve(siteID, m.held-prev.held-st.stagedBytes(siteID, who, set))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
 
 	if err := os.MkdirAll(st.siteDir(siteID), 0o700); err != nil {
 		return nil, 0, err
@@ -378,68 +454,33 @@ func (st *Storage) commit(siteID string, mutate func(map[string]FileEntry) error
 	st.mu.Lock()
 	st.cache[siteID] = m
 	st.mu.Unlock()
+	st.unstage(siteID, who, set)
 
-	// GC runs after the manifest swap: a crash mid-sweep leaves orphan blobs
-	// (harmless, retried next deploy) rather than a manifest pointing at a
+	// GC runs after the manifest swap: a crash halfway leaves orphan blobs
+	// (harmless, the sweep takes them) rather than a manifest pointing at a
 	// file that is already gone.
 	return m, st.gc(siteID, m, prev), nil
 }
 
-// gcGrace protects blobs no manifest has ever referenced: content that has
-// been uploaded for a deploy which has not landed yet. Collecting those breaks
-// every other writer on the site — one agent's deploy would sweep away a
-// second agent's staged uploads, and the second agent's deploy would then fail
-// its own presence check, forever.
-const gcGrace = time.Hour
+// errMissingContent is the one answer to a hash that cannot be published,
+// whether it is absent or merely not the caller's to know about.
+func errMissingContent(p string) error {
+	return errors.New("missing uploaded content for " + p + "; re-run the deploy")
+}
 
-// gc removes a site's unreferenced blobs. prev is the manifest being replaced:
-// anything it referenced and the new one does not is unambiguously garbage and
-// goes immediately, while a blob neither version knows about is either a
-// staged upload or the remains of an abandoned one, and only the second is
-// safe to touch.
+// gc removes what prev, the manifest being replaced, referred to and nothing
+// uses any more. Content no manifest has ever referred to is not its business:
+// that may be staged for a deploy still on its way, and the sweep takes it once
+// it is old. Nor does it walk the store, which would let a scoped token tell from
+// the time a delete takes whether the rest of the site holds the same content.
 func (st *Storage) gc(siteID string, m, prev *Manifest) int {
-	live := make(map[string]bool, len(m.Files))
-	for _, e := range m.Files {
-		live[e.Hash] = true
-	}
-	orphaned := map[string]bool{}
-	for _, e := range prev.Files {
-		if !live[e.Hash] {
-			orphaned[e.Hash] = true
-		}
-	}
-	// ponytail: nothing became garbage, so skip the walk entirely rather than
-	// scan the whole blob tree on every single-file push. Abandoned uploads
-	// wait for the next commit that does orphan something; they are bounded by
-	// the upload limit and invisible to the site either way.
-	if len(orphaned) == 0 {
-		return 0
-	}
-
-	cutoff := time.Now().Add(-gcGrace)
-	blobs := filepath.Join(st.siteDir(siteID), "blobs")
+	live := st.inUse(siteID, m)
 	removed := 0
-	_ = filepath.WalkDir(blobs, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil //nolint:nilerr // a partially readable store still GCs what it can
-		}
-		if strings.HasPrefix(d.Name(), ".upload-") {
-			return nil // an upload in flight, not an orphan
-		}
-		if live[d.Name()] {
-			return nil
-		}
-		if !orphaned[d.Name()] {
-			info, err := d.Info()
-			if err != nil || info.ModTime().After(cutoff) {
-				return nil //nolint:nilerr // staged for a deploy that has not happened yet
-			}
-		}
-		if os.Remove(p) == nil {
+	for _, e := range prev.Files {
+		if !live[e.Hash] && os.Remove(st.blobPath(siteID, e.Hash)) == nil {
 			removed++
 		}
-		return nil
-	})
+	}
 	return removed
 }
 
@@ -515,7 +556,7 @@ func (m *Manifest) HasDir(dir string) bool {
 func (m *Manifest) Usage() int64 {
 	var n int64
 	for _, e := range m.Files {
-		n += e.Size
+		n += max(e.Size, 0) // older versions stored what the client claimed
 	}
 	return n
 }
@@ -527,6 +568,8 @@ func (st *Storage) DeleteSite(siteID string) error {
 
 	st.mu.Lock()
 	delete(st.cache, siteID)
+	delete(st.staged, siteID)
+	st.gone[siteID] = true
 	st.mu.Unlock()
 	// ponytail: the lock entry stays behind — dropping it would hand a
 	// concurrent deploy a different mutex and undo the serialisation. It is

@@ -269,8 +269,8 @@ func cmdRm(args []string) error {
 	if err := c.patchJSON("/api/sites/"+s.ID+"/files", map[string]any{"delete": del}, &res); err != nil {
 		return err
 	}
-	fmt.Printf("deleted %d file(s), now v%d: %d files, %s live, %d blobs collected\n",
-		total, res.Version, res.Files, humanBytes(res.Bytes), res.Removed)
+	fmt.Printf("deleted %d file(s), now v%d: %d files, %s live%s\n",
+		total, res.Version, res.Files, humanBytes(res.Bytes), collected(res.Removed))
 	return nil
 }
 

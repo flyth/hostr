@@ -61,7 +61,8 @@ rather than the proxy's.
 | `HOSTR_ALIAS_DOMAIN` | *(unset)* | parent domain for guest links. Unset means the feature is off |
 | `HOSTR_ADMIN_USER` | `admin` | first account, created on an empty store |
 | `HOSTR_ADMIN_PASSWORD` | *(generated)* | printed to the log once if unset |
-| `HOSTR_MAX_UPLOAD` | `104857600` | per-file upload ceiling, bytes |
+| `HOSTR_MAX_UPLOAD` | `104857600` | per-file upload ceiling, bytes; applies to the whole file even when it arrives in parts |
+| `HOSTR_MAX_STORAGE` | `10737418240` | bytes all sites of one account may hold together; see [Storage limit](#storage-limit) |
 | `HOSTR_SECURE_COOKIES` | `true` | set `false` only for local HTTP |
 | `HOSTR_TRUST_PROXY` | `false` | read the client address from `X-Forwarded-For` |
 
@@ -351,7 +352,8 @@ read a file off disk anyway.
 3. It uploads only the missing content
    (`PUT /api/sites/{id}/blobs/{hash}`). The server re-hashes every byte it
    receives and rejects anything that does not match the declared hash, so a
-   client cannot claim a blob it did not upload.
+   client cannot claim a blob it did not upload. Anything over 8 MiB goes up
+   in parts; see [Large files](#large-files).
 4. It posts the complete path → hash manifest
    (`POST /api/sites/{id}/deploy`). The swap is a single atomic rename.
    Files absent from the new manifest stop being served immediately, and their
@@ -366,6 +368,59 @@ instead, which sets and removes exactly what it is given. Both paths
 read-modify-write the manifest under the same per-site lock, so two writers
 never merge onto a stale base, and both garbage collect only after the new
 manifest is safely in place.
+
+## Large files
+
+`hostrctl` sends a file over 8 MiB in 8 MiB parts, on `deploy` and `push` alike.
+A part that fails is retried with exponential backoff. After an interruption, run
+the same command again: a file that was partway through continues from the parts
+that arrived, and files that had finished are not sent again for 24 hours. The
+exception is a scoped token after a server restart, which has to resend those.
+
+A reverse proxy in front has to accept request bodies of 16 MiB, whatever the
+size of your largest file: that covers a part and the largest manifest the
+server takes. nginx stops at 1 MB unless told otherwise
+(`client_max_body_size 16m`).
+
+There is nothing to create first and no upload ID to keep. An upload is named by
+the content it will become, and `size` — the length of the whole file — goes on
+every call:
+
+| Request | Meaning |
+| --- | --- |
+| `GET /api/sites/{id}/blobs/{hash}/parts?size=N` | the part size, the number of parts, and which have arrived |
+| `PUT /api/sites/{id}/blobs/{hash}/parts/{part}?size=N` | one part, numbered from 1, in any order or in parallel; every part but the last is exactly `part_size` bytes |
+| `POST /api/sites/{id}/blobs/{hash}/parts?size=N` | assemble and verify; `409` if parts are missing, which is also the answer to repeating a call that already succeeded. If an answer got lost, go on and publish: that is refused if the content is not there |
+| `DELETE /api/sites/{id}/blobs/{hash}/parts?size=N` | abandon it now rather than letting it expire |
+
+One part has an hour to arrive. An upload that receives nothing for 24 hours
+is deleted, parts and all, and one credential may have at most 100 unfinished
+uploads per site. Assembling briefly needs room on disk for the file twice.
+
+The single-request `PUT /api/sites/{id}/blobs/{hash}` still takes files of any
+permitted size, and `hostrctl` falls back to it against a server too old to know
+about parts.
+
+## Storage limit
+
+Everything the sites of one account hold together may not exceed
+`HOSTR_MAX_STORAGE`, 10 GiB unless set. It is per account rather than per site
+because anyone may create another site, and it is charged to a site's owner
+whoever does the uploading. Past it, uploads and any publish that would add to
+the total get a `507`. Serving, deleting and publishing fewer of the files already
+there still work; new content, however small, needs room first.
+
+What counts is what the panel shows as a site's size, plus 4 KiB per file, plus
+uploads that are not published yet. The same content under two paths counts
+twice even though it is stored once. A deploy uploads before it replaces, so it
+needs room for what changed next to what is live. An upload that is never
+published is deleted after 24 hours, and counts until then or until the server
+restarts. Anyone who may write to a site can use up its owner's allowance;
+deleting the files frees it at once.
+
+**Upgrading:** an account already over the limit keeps everything it has and
+cannot upload more until it is raised. There is no value for "unlimited"; set one
+larger than the disk.
 
 ## Security model
 
@@ -403,10 +458,19 @@ manifest is safely in place.
   a limited token must not reach include the one that mints tokens, and a
   credential able to issue itself an unrestricted replacement is not limited at
   all.
-- Blob existence is not an oracle. `POST /check` answers a scoped token only
-  about content its own scopes already reference, so it cannot confirm that a
-  guessed document exists elsewhere in the site — at worst it re-uploads bytes
-  the server happens to have.
+- Blob existence is not an oracle, and a hash is not a password. A scoped token
+  may refer by hash only to content its own scopes already publish or that it
+  uploaded itself; `POST /check`, a deploy and a patch treat every other hash as
+  one that exists nowhere. So it can neither confirm that a guessed document
+  exists elsewhere in the site nor pull it into its own scope — at worst it
+  re-uploads bytes the server happens to have. What a write reports back, and
+  what counts towards the storage limit, do not depend on it either. How full the
+  account is overall can be inferred by running into the limit.
+- Sending a file in parts is held to the same rules as sending it whole: the
+  size limit covers the assembled file, and nothing becomes a blob until the
+  complete content has been hashed and matches. Unfinished uploads belong to the
+  credential that started them, so one token can neither see nor tamper with
+  another's.
 - File sizes in a manifest come from the blob on disk, never from the client
   that declared them.
 - The panel previews a site's files through the API rather than from the site's

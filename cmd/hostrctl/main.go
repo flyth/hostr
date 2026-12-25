@@ -10,6 +10,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -18,10 +19,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -171,11 +174,26 @@ func (c *client) do(method, p string, body io.Reader, contentType string, out an
 	if err != nil {
 		return err
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	return c.send(req, out)
+}
+
+// put sends size bytes of file content.
+func (c *client) put(ctx context.Context, p string, body io.Reader, size int64) error {
+	req, err := http.NewRequestWithContext(ctx, "PUT", c.server+p, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	req.Header.Set("Content-Type", "application/octet-stream")
+	return c.send(req, nil)
+}
+
+func (c *client) send(req *http.Request, out any) error {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -582,8 +600,8 @@ func cmdDeploy(args []string) error {
 	if err := c.postJSON("/api/sites/"+s.ID+"/deploy", map[string]any{"scope": scope, "files": local}, &res); err != nil {
 		return err
 	}
-	fmt.Printf("deployed v%d: %d files, %s live, %d stale blobs collected\n",
-		res.Version, res.Files, humanBytes(res.Bytes), res.Removed)
+	fmt.Printf("deployed v%d: %d files, %s live%s\n",
+		res.Version, res.Files, humanBytes(res.Bytes), collected(res.Removed))
 	return nil
 }
 
@@ -631,6 +649,10 @@ func uploadAll(c *client, siteID, dir string, local map[string]fileEntry, upload
 	return firstErr
 }
 
+// partsOver is the size above which a file goes up in parts. The server decides
+// how big the parts are; this only decides when they are worth the extra calls.
+const partsOver = 8 << 20
+
 func putBlob(c *client, siteID, hash, path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -641,30 +663,98 @@ func putBlob(c *client, siteID, hash, path string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest("PUT", c.server+"/api/sites/"+siteID+"/blobs/"+hash, f)
-	if err != nil {
+	blob := "/api/sites/" + siteID + "/blobs/" + hash
+	if st.Size() > partsOver {
+		err := putParts(c, blob+"/parts", f, st.Size())
+		var ae *apiError
+		if !errors.As(err, &ae) || ae.Status != http.StatusNotFound {
+			return err
+		}
+		// A server from before multipart uploads has no such endpoint, but
+		// still takes the file whole.
+	}
+	return c.put(context.Background(), blob, f, st.Size())
+}
+
+// partTimeout is how long one part may take before it is presumed stalled and
+// sent again. It matches the server's own limit.
+const partTimeout = time.Hour
+
+// putParts uploads a file in parts, skipping any the server already holds from
+// an earlier attempt — which is the whole of what resuming means here.
+//
+// ponytail: one part at a time; -j already runs whole files in parallel. The
+// server takes parts in any order, so fan out here if single large files on
+// high-latency links turn out slow.
+func putParts(c *client, base string, f io.ReaderAt, size int64) error {
+	query := fmt.Sprintf("?size=%d", size)
+	var up struct {
+		PartSize int64   `json:"part_size"`
+		Received []int64 `json:"received"`
+	}
+	if err := retry(func() error { return c.getJSON(base+query, &up) }); err != nil {
 		return err
 	}
-	req.ContentLength = st.Size()
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
+	if up.PartSize < 1 {
+		return errors.New("server sent no part size")
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode >= 400 {
-		var e struct {
-			Error string `json:"error"`
+	n := int64(0)
+	for off := int64(0); off < size; off += up.PartSize {
+		n++
+		if slices.Contains(up.Received, n) {
+			continue
 		}
-		msg := strings.TrimSpace(string(body))
-		if json.Unmarshal(body, &e) == nil && e.Error != "" {
-			msg = e.Error
+		length := min(up.PartSize, size-off)
+		if err := retry(func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), partTimeout)
+			defer cancel()
+			return c.put(ctx, fmt.Sprintf("%s/%d%s", base, n, query), io.NewSectionReader(f, off, length), length)
+		}); err != nil {
+			return err
 		}
-		return &apiError{Status: resp.StatusCode, Message: msg}
 	}
-	return nil
+	err := retry(func() error { return c.do("POST", base+query, nil, "", nil) })
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Status == http.StatusConflict {
+		// Every part was there a moment ago, so they are gone because the file
+		// was assembled: by our own earlier attempt whose answer got lost, or by
+		// another run using this token. If not, publishing the manifest says so,
+		// since it refuses content the server does not have. Parts sent after
+		// the other run finished belong to nothing, so clear them away.
+		_ = c.do("DELETE", base+query, nil, "", nil)
+		return nil
+	}
+	return err
+}
+
+// retryDelay is the first backoff step. A variable so tests need not wait it out.
+var retryDelay = time.Second
+
+// retry runs fn up to five times, backing off exponentially with jitter, for as
+// long as the failure looks like it could pass.
+func retry(fn func() error) error {
+	for i := 0; ; i++ {
+		err := fn()
+		if i == 4 || !temporary(err) {
+			return err
+		}
+		d := retryDelay << i
+		time.Sleep(d/2 + rand.N(d/2+1))
+	}
+}
+
+// temporary reports whether a failure is worth repeating: the connection broke,
+// or the server or a proxy in front of it said "not now" rather than "no".
+func temporary(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Status == http.StatusInsufficientStorage {
+		return false // over the storage limit; waiting makes no room
+	}
+	return ae == nil || ae.Status >= 500 ||
+		ae.Status == http.StatusRequestTimeout || ae.Status == http.StatusTooManyRequests
 }
 
 // scan hashes every file under dir. Symlinks are not followed: a link pointing
@@ -796,6 +886,15 @@ func printList(prefix string, items []string) {
 	for _, i := range items {
 		fmt.Println(prefix + i)
 	}
+}
+
+// collected is the tail of a deploy's summary. A scoped token is not told how
+// much was collected, so nothing is said rather than a zero that may be wrong.
+func collected(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d stale blobs collected", n)
 }
 
 func humanBytes(n int64) string {
